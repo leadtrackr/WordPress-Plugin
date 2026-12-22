@@ -9,7 +9,7 @@
  * @wordpress-plugin
  * Plugin Name:       LeadTrackr
  * Description:       Capture form submissions and send lead data to LeadTrackr for offline conversion tracking, attribution, and channel flow analysis.
- * Version:           1.1.2
+ * Version:           1.2.0
  * Author:            LeadTrackr
  * Author URI:        https://leadtrackr.io/
  * License:           GPL-2.0+
@@ -22,7 +22,7 @@ if (!defined('ABSPATH')) {
     exit; // Exit if accessed directly
 }
 
-define('LEADTRACKR_PLUGIN_VERSION', '1.1.2');
+define('LEADTRACKR_PLUGIN_VERSION', '1.2.0');
 
 define('LEADTRACKR_API_NAMESPACE', 'leadtrackr/v1');
 define('LEADTRACKR_LEAD_ENDPOINT_LEGACY', 'https://app.leadtrackr.io/api/leads/createLead');
@@ -409,6 +409,104 @@ function leadtrackr_list_get_elementor_forms($offset = 0)
     return $all_forms;
 }
 
+/**
+ * The forms a builder has on this site, as ID => title. Null when the builder
+ * is not active.
+ */
+function leadtrackr_available_forms($builder)
+{
+    $forms = array();
+
+    if ($builder === 'ninja') {
+        if (!function_exists('Ninja_Forms')) {
+            return null;
+        }
+        foreach ((array)Ninja_Forms()->form()->get_forms() as $form) {
+            $forms[(int)$form->get_id()] = (string)$form->get_setting('title');
+        }
+    } elseif ($builder === 'formidable') {
+        if (!class_exists('FrmForm')) {
+            return null;
+        }
+        foreach ((array)FrmForm::getAll(array('is_template' => 0, 'status' => 'published')) as $form) {
+            // A repeater is stored as a form inside a form. It is not one to choose.
+            if (!empty($form->parent_form_id)) {
+                continue;
+            }
+            $forms[(int)$form->id] = (string)$form->name;
+        }
+    } elseif ($builder === 'forminator') {
+        if (!class_exists('Forminator_API')) {
+            return null;
+        }
+        $found = Forminator_API::get_forms(null, 1, 200);
+        foreach (is_array($found) ? $found : array() as $form) {
+            $forms[(int)$form->id] = isset($form->settings['formName']) ? (string)$form->settings['formName'] : 'Form ' . $form->id;
+        }
+    } elseif ($builder === 'sureforms') {
+        if (!post_type_exists('sureforms_form')) {
+            return null;
+        }
+        foreach (get_posts(array('post_type' => 'sureforms_form', 'post_status' => 'publish', 'numberposts' => 200)) as $form) {
+            $forms[(int)$form->ID] = (string)$form->post_title;
+        }
+    }
+
+    return $forms;
+}
+
+/**
+ * What the settings page needs for one builder: whether it is active, its forms
+ * with the stored choice per form, and the track-all switch.
+ */
+function leadtrackr_builder_data($builder)
+{
+    $stored = leadtrackr_forms_option('leadtrackr_' . $builder . '_forms');
+    $track_all = (bool)get_option('leadtrackr_' . $builder . '_track_all', false);
+
+    try {
+        $available = leadtrackr_available_forms($builder);
+    } catch (\Throwable $e) {
+        // A form plugin that fails to list its forms must not take the whole
+        // settings page down with it.
+        $available = null;
+    }
+
+    if ($available === null) {
+        return array('enabled' => false, 'forms' => $stored, 'trackAll' => $track_all);
+    }
+
+    $forms = array();
+    foreach ($available as $id => $title) {
+        $form = array('id' => $id, 'title' => $title, 'sendToLeadTrackr' => false, 'customTitle' => '');
+        foreach ($stored as $stored_form) {
+            if ((string)$stored_form['id'] === (string)$id) {
+                $form = array_merge($form, $stored_form, array('id' => $id));
+                break;
+            }
+        }
+        $forms[] = $form;
+    }
+
+    return array('enabled' => true, 'forms' => $forms, 'trackAll' => $track_all);
+}
+
+/** The custom forms switch and the last time the site's own code offered a lead. */
+function leadtrackr_custom_forms_data()
+{
+    $last = get_option('leadtrackr_custom_last', array());
+    if (!is_array($last)) {
+        $last = array();
+    }
+
+    return array(
+        'enabled' => leadtrackr_custom_forms_enabled(),
+        'lastAt' => isset($last['at']) ? (int)$last['at'] : 0,
+        'lastName' => isset($last['name']) ? (string)$last['name'] : '',
+        'lastSent' => !empty($last['sent']),
+    );
+}
+
 function leadtrackr_get_global_data()
 {
     $gravity_forms_enabled = class_exists('GFForms');
@@ -625,10 +723,16 @@ function leadtrackr_get_global_data()
             'forms' => $fluent_forms_forms,
             'trackAll' => (bool)get_option('leadtrackr_fluent_track_all', false),
         ),
+        'ninjaForms' => leadtrackr_builder_data('ninja'),
+        'formidable' => leadtrackr_builder_data('formidable'),
+        'forminator' => leadtrackr_builder_data('forminator'),
+        'sureforms' => leadtrackr_builder_data('sureforms'),
         'divi' => array(
             'enabled' => $divi_theme_enabled,
             'processContactForm' => $divi_process_contact_form,
         ),
+        'status' => leadtrackr_delivery_status(),
+        'customForms' => leadtrackr_custom_forms_data(),
         'leadbot' => leadtrackr_get_leadbot_settings(),
         'leadbotSrc' => LEADTRACKR_LEADBOT_SRC,
         'leadbotPreviewEndpoint' => esc_url_raw(rest_url(LEADTRACKR_API_NAMESPACE . '/leadbot-preview-lead')),
@@ -892,6 +996,10 @@ function leadtrackr_register_rest_api()
                 'elementor' => 'leadtrackr_elementor_track_all',
                 'wpforms' => 'leadtrackr_wpforms_track_all',
                 'fluent-forms' => 'leadtrackr_fluent_track_all',
+                'ninja-forms' => 'leadtrackr_ninja_track_all',
+                'formidable' => 'leadtrackr_formidable_track_all',
+                'forminator' => 'leadtrackr_forminator_track_all',
+                'sureforms' => 'leadtrackr_sureforms_track_all',
             );
 
             if (!isset($allowed_builders[$builder])) {
@@ -979,6 +1087,40 @@ function leadtrackr_register_rest_api()
         'permission_callback' => 'leadtrackr_check_admin_permission',
     ));
 
+    $form_list_routes = array(
+        'ninja-forms' => 'leadtrackr_ninja_forms',
+        'formidable' => 'leadtrackr_formidable_forms',
+        'forminator' => 'leadtrackr_forminator_forms',
+        'sureforms' => 'leadtrackr_sureforms_forms',
+    );
+    foreach ($form_list_routes as $route => $option) {
+        register_rest_route(LEADTRACKR_API_NAMESPACE, '/' . $route, array(
+            'methods' => 'POST',
+            'callback' => function (WP_REST_Request $request) use ($option) {
+                $params = $request->get_json_params();
+                update_option($option, leadtrackr_sanitize_forms_data($params['forms'] ?? array()));
+
+                return new WP_REST_Response(array(
+                    'success' => true,
+                ));
+            },
+            'permission_callback' => 'leadtrackr_check_admin_permission',
+        ));
+    }
+
+    register_rest_route(LEADTRACKR_API_NAMESPACE, '/custom-forms', array(
+        'methods' => 'POST',
+        'callback' => function (WP_REST_Request $request) {
+            $params = $request->get_json_params();
+            update_option('leadtrackr_custom_forms_enabled', !empty($params['enabled']) ? '1' : '0');
+
+            return new WP_REST_Response(array(
+                'success' => true,
+            ));
+        },
+        'permission_callback' => 'leadtrackr_check_admin_permission',
+    ));
+
     register_rest_route(LEADTRACKR_API_NAMESPACE, '/divi', array(
         'methods' => 'POST',
         'callback' => function (WP_REST_Request $request) {
@@ -1001,6 +1143,53 @@ define('leadtrackr_lastNamePossibleNames', array('last_name', 'lastName', 'last-
 define('leadtrackr_emailPossibleNames', array('email', 'Email', 'e-mail', 'E-mail', 'e-mail address', 'E-mail Address', 'email address', 'Email Address', 'emailadres', 'Emailadres', 'e-mailadres', 'E-mailadres'));
 define('leadtrackr_phonePossibleNames', array('phone', 'Phone', 'phone number', 'Phone Number', 'telefoon', 'Telefoon', 'telefoonnummer', 'Telefoonnummer'));
 define('leadtrackr_companyPossibleNames', array('company', 'Company', 'company name', 'Company Name', 'bedrijf', 'Bedrijf', 'bedrijfsnaam', 'Bedrijfsnaam'));
+
+/**
+ * The visitor's IP address.
+ *
+ * Behind Cloudflare, a load balancer or a caching proxy, REMOTE_ADDR is the
+ * proxy: every lead would carry the same address, and the country and the ad
+ * platforms' matching would be wrong for all of them. The proxy passes the real
+ * address on in a header, so those are read first.
+ *
+ * A header is the visitor's to send, so a value is only used when it is a valid
+ * public address. That leaves one thing a visitor can do on a site without a
+ * proxy: misstate the address on their own lead.
+ */
+function leadtrackr_client_ip()
+{
+    $candidates = array();
+
+    foreach (array('HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_REAL_IP') as $header) {
+        if (empty($_SERVER[$header]) || !is_string($_SERVER[$header])) {
+            continue;
+        }
+        // X-Forwarded-For is a list, the visitor first and each proxy after it.
+        foreach (explode(',', sanitize_text_field(wp_unslash($_SERVER[$header]))) as $part) {
+            $candidates[] = trim($part);
+        }
+    }
+
+    $ip = '';
+    foreach ($candidates as $candidate) {
+        if (filter_var($candidate, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            $ip = $candidate;
+            break;
+        }
+    }
+
+    if ($ip === '' && !empty($_SERVER['REMOTE_ADDR']) && is_string($_SERVER['REMOTE_ADDR'])) {
+        $remote = sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR']));
+        $ip = filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '';
+    }
+
+    /**
+     * Filters the visitor IP address sent with a lead.
+     *
+     * @param string $ip The detected address, or an empty string.
+     */
+    return (string)apply_filters('leadtrackr_client_ip', $ip);
+}
 
 /**
  * Extract userData from a flat key-value array of form fields.
@@ -1495,6 +1684,39 @@ function leadtrackr_send_lead($data)
         }
     }
 
+    // One ID per submission, fixed before the first attempt. LeadTrackr treats
+    // a second request with the same ID as the same lead, which is what makes a
+    // retry safe: a send that timed out here may still have arrived there.
+    if (isset($data['formData']) && is_array($data['formData']) && empty($data['formData']['uniqueEventId'])) {
+        $data['formData']['uniqueEventId'] = 'wp-' . wp_generate_uuid4();
+    }
+
+    // This call blocks the visitor's form submission, so it must fail fast
+    // rather than hold the page while LeadTrackr is unreachable.
+    $response = leadtrackr_post_lead($data, 5);
+
+    if (leadtrackr_lead_is_delivered($response)) {
+        leadtrackr_record_delivery(true);
+    } else {
+        leadtrackr_record_delivery(false, leadtrackr_lead_failure_code($response));
+        if (leadtrackr_lead_should_retry($response)) {
+            leadtrackr_queue_lead($data, leadtrackr_lead_failure_code($response));
+        }
+    }
+
+    return $response;
+}
+
+/**
+ * One request to the lead API. Used for the first attempt and for retries, so
+ * both pick the endpoint and the token from the settings as they are now.
+ *
+ * @param array $data    The complete lead payload.
+ * @param int   $timeout Seconds to wait for LeadTrackr.
+ * @return array|WP_Error
+ */
+function leadtrackr_post_lead($data, $timeout)
+{
     $api_token = leadtrackr_decrypt_token(get_option('leadtrackr_api_token', ''));
     $has_token = !empty($api_token);
 
@@ -1510,15 +1732,339 @@ function leadtrackr_send_lead($data)
     $response = wp_remote_post($endpoint, array(
         'body' => wp_json_encode($data),
         'headers' => $headers,
-        // This call blocks the visitor's form submission, so it must fail fast
-        // rather than hold the page while LeadTrackr is unreachable.
-        'timeout' => 5,
+        'timeout' => $timeout,
     ));
 
     leadtrackr_log_lead_result($response, $endpoint);
 
     return $response;
 }
+
+function leadtrackr_lead_is_delivered($response)
+{
+    if (is_wp_error($response) || !is_array($response)) {
+        return false;
+    }
+    $code = (int)wp_remote_retrieve_response_code($response);
+    return $code >= 200 && $code < 300;
+}
+
+/** A short code for the settings page and the queue: "timeout" or "http_503". Never the response text. */
+function leadtrackr_lead_failure_code($response)
+{
+    if (is_wp_error($response)) {
+        return 'no_connection';
+    }
+    return 'http_' . (int)wp_remote_retrieve_response_code($response);
+}
+
+/**
+ * Only failures that a later attempt can turn into a lead are retried: no
+ * answer at all, or an answer that says "try again" (timeout, rate limit, a
+ * server error). A 400, 401 or 403 means the request itself is wrong, and
+ * sending the same request again gives the same answer.
+ */
+function leadtrackr_lead_should_retry($response)
+{
+    if (is_wp_error($response)) {
+        return true;
+    }
+    $code = (int)wp_remote_retrieve_response_code($response);
+    return $code === 408 || $code === 425 || $code === 429 || $code >= 500;
+}
+
+/** When the last lead arrived and when the last one failed, for the settings page. */
+function leadtrackr_record_delivery($delivered, $code = '')
+{
+    $status = get_option('leadtrackr_delivery', array());
+    if (!is_array($status)) {
+        $status = array();
+    }
+
+    if ($delivered) {
+        $status['lastSuccessAt'] = time();
+
+        // Leads sent per day, for the "last 7 days" figure on the settings
+        // page. A count only: nothing about the lead itself is kept.
+        $days = isset($status['days']) && is_array($status['days']) ? $status['days'] : array();
+        $today = gmdate('Y-m-d');
+        $days[$today] = (isset($days[$today]) ? (int)$days[$today] : 0) + 1;
+        ksort($days);
+        $status['days'] = array_slice($days, -8, null, true);
+    } else {
+        $status['lastFailureAt'] = time();
+        $status['lastFailureCode'] = $code;
+    }
+
+    update_option('leadtrackr_delivery', $status, false);
+}
+
+/**
+ * What the status card on the settings page shows: whether leads arrive, how
+ * many are waiting, and why the last one failed. Times, counts and a code only.
+ */
+function leadtrackr_delivery_status()
+{
+    $status = get_option('leadtrackr_delivery', array());
+    if (!is_array($status)) {
+        $status = array();
+    }
+
+    $sent = 0;
+    $since = gmdate('Y-m-d', time() - 6 * DAY_IN_SECONDS);
+    foreach (isset($status['days']) && is_array($status['days']) ? $status['days'] : array() as $day => $count) {
+        if ($day >= $since) {
+            $sent += (int)$count;
+        }
+    }
+
+    $dropped = 0;
+    foreach (isset($status['droppedDays']) && is_array($status['droppedDays']) ? $status['droppedDays'] : array() as $day => $count) {
+        if ($day >= $since) {
+            $dropped += (int)$count;
+        }
+    }
+
+    $queued = 0;
+    $next_attempt = 0;
+    foreach (leadtrackr_retry_keys() as $key) {
+        $item = get_option($key, null);
+        if (!is_array($item)) {
+            continue;
+        }
+        $queued++;
+        $due = isset($item['nextAttemptAt']) ? (int)$item['nextAttemptAt'] : 0;
+        $next_attempt = $next_attempt ? min($next_attempt, $due) : $due;
+    }
+
+    return array(
+        'now' => time(),
+        'lastSuccessAt' => isset($status['lastSuccessAt']) ? (int)$status['lastSuccessAt'] : 0,
+        'lastFailureAt' => isset($status['lastFailureAt']) ? (int)$status['lastFailureAt'] : 0,
+        'lastFailureCode' => isset($status['lastFailureCode']) ? (string)$status['lastFailureCode'] : '',
+        'sentLast7Days' => $sent,
+        'droppedLast7Days' => $dropped,
+        'queued' => $queued,
+        'nextAttemptAt' => $next_attempt,
+    );
+}
+
+/**
+ * Retry queue.
+ *
+ * A lead that could not be delivered is kept and sent again in the background,
+ * so an outage at LeadTrackr or on the site's own network costs a delay rather
+ * than the lead. Every lead is its own option row: two forms failing in the
+ * same second each write their own row and cannot overwrite one another.
+ */
+define('LEADTRACKR_RETRY_HOOK', 'leadtrackr_retry_leads');
+define('LEADTRACKR_RETRY_PREFIX', 'leadtrackr_retry_');
+// Deliberately not under the prefix above: everything under it is a queued lead.
+define('LEADTRACKR_RETRY_LOCK', 'leadtrackr_queue_lock');
+define('LEADTRACKR_RETRY_MAX_QUEUED', 200);
+// A lead that has waited this long is dropped untried: it is contact data, and
+// it should not sit in the database of a site whose retries never run.
+define('LEADTRACKR_RETRY_MAX_AGE', 14 * DAY_IN_SECONDS);
+
+/** Seconds to wait before retry 1, 2, 3 ... After the last one the lead is given up. */
+function leadtrackr_retry_delays()
+{
+    return array(
+        2 * MINUTE_IN_SECONDS,
+        10 * MINUTE_IN_SECONDS,
+        HOUR_IN_SECONDS,
+        3 * HOUR_IN_SECONDS,
+        6 * HOUR_IN_SECONDS,
+        12 * HOUR_IN_SECONDS,
+        DAY_IN_SECONDS,
+    );
+}
+
+/** Option names of the queued leads, oldest first. */
+function leadtrackr_retry_keys($limit = LEADTRACKR_RETRY_MAX_QUEUED)
+{
+    global $wpdb;
+
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+    $keys = $wpdb->get_col($wpdb->prepare(
+        "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_id ASC LIMIT %d",
+        $wpdb->esc_like(LEADTRACKR_RETRY_PREFIX) . '%',
+        (int)$limit
+    ));
+
+    return is_array($keys) ? $keys : array();
+}
+
+function leadtrackr_queue_lead($data, $code)
+{
+    // A full queue means something has been wrong for a long time. Past this
+    // point the site's database is protected rather than the lead.
+    if (count(leadtrackr_retry_keys()) >= LEADTRACKR_RETRY_MAX_QUEUED) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+        error_log('[LeadTrackr] Retry queue is full, lead not queued.');
+        return;
+    }
+
+    $delays = leadtrackr_retry_delays();
+    $next = time() + $delays[0];
+
+    add_option(LEADTRACKR_RETRY_PREFIX . str_replace('-', '', wp_generate_uuid4()), array(
+        'data' => $data,
+        'attempts' => 0,
+        'queuedAt' => time(),
+        'nextAttemptAt' => $next,
+        'lastCode' => $code,
+    ), '', false);
+
+    leadtrackr_schedule_retry($next);
+}
+
+/** Remove a queued lead that will not be tried again, and count it for the settings page. */
+function leadtrackr_give_up_on_lead($key, $attempts)
+{
+    delete_option($key);
+
+    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+    error_log('[LeadTrackr] Gave up on a queued lead after ' . (int)$attempts . ' retries.');
+
+    $status = get_option('leadtrackr_delivery', array());
+    if (!is_array($status)) {
+        $status = array();
+    }
+    $dropped = isset($status['droppedDays']) && is_array($status['droppedDays']) ? $status['droppedDays'] : array();
+    $today = gmdate('Y-m-d');
+    $dropped[$today] = (isset($dropped[$today]) ? (int)$dropped[$today] : 0) + 1;
+    ksort($dropped);
+    $status['droppedDays'] = array_slice($dropped, -8, null, true);
+    update_option('leadtrackr_delivery', $status, false);
+}
+
+/** Make sure the retry runs at $timestamp at the latest. */
+function leadtrackr_schedule_retry($timestamp)
+{
+    $scheduled = wp_next_scheduled(LEADTRACKR_RETRY_HOOK);
+    if ($scheduled && $scheduled <= $timestamp) {
+        return;
+    }
+    if ($scheduled) {
+        wp_unschedule_event($scheduled, LEADTRACKR_RETRY_HOOK);
+    }
+    wp_schedule_single_event($timestamp, LEADTRACKR_RETRY_HOOK);
+}
+
+/**
+ * Send the queued leads that are due. Runs from WP-Cron.
+ */
+function leadtrackr_retry_leads()
+{
+    // One run at a time, as far as WordPress options can promise that: a lock
+    // older than five minutes is from a run that died. Two runs that do slip
+    // through together send the same lead twice, with the same event ID, and
+    // LeadTrackr keeps one.
+    $lock = get_option(LEADTRACKR_RETRY_LOCK, 0);
+    if ($lock && (time() - (int)$lock) < 5 * MINUTE_IN_SECONDS) {
+        return;
+    }
+    delete_option(LEADTRACKR_RETRY_LOCK);
+    if (!add_option(LEADTRACKR_RETRY_LOCK, time(), '', false)) {
+        return;
+    }
+
+    $delays = leadtrackr_retry_delays();
+    $started = time();
+    $next_wake = 0;
+    // Set when LeadTrackr does not answer at all. Every further attempt in this
+    // run would wait out the same timeout, so the rest is left for the next run.
+    $unreachable = false;
+
+    foreach (leadtrackr_retry_keys() as $key) {
+        $item = get_option($key, null);
+        if (!is_array($item) || empty($item['data']) || !is_array($item['data'])) {
+            delete_option($key);
+            continue;
+        }
+
+        $attempts = isset($item['attempts']) ? (int)$item['attempts'] : 0;
+        $due = isset($item['nextAttemptAt']) ? (int)$item['nextAttemptAt'] : 0;
+        $queued_at = isset($item['queuedAt']) ? (int)$item['queuedAt'] : 0;
+
+        if ($attempts >= count($delays) || (time() - $queued_at) > LEADTRACKR_RETRY_MAX_AGE) {
+            leadtrackr_give_up_on_lead($key, $attempts);
+            continue;
+        }
+
+        // Not due yet, this run has used its time, or LeadTrackr did not answer
+        // a moment ago: leave it for the next run.
+        if ($due > time() || (time() - $started) > 20 || $unreachable) {
+            $wake = max($due, time() + MINUTE_IN_SECONDS);
+            $next_wake = $next_wake ? min($next_wake, $wake) : $wake;
+            continue;
+        }
+
+        $response = leadtrackr_post_lead($item['data'], 8);
+
+        if (leadtrackr_lead_is_delivered($response)) {
+            leadtrackr_record_delivery(true);
+            delete_option($key);
+            continue;
+        }
+
+        leadtrackr_record_delivery(false, leadtrackr_lead_failure_code($response));
+
+        if (!leadtrackr_lead_should_retry($response)) {
+            // LeadTrackr answered, and the answer is no. Trying again cannot help.
+            delete_option($key);
+            continue;
+        }
+
+        if (is_wp_error($response)) {
+            $unreachable = true;
+        }
+
+        $attempts++;
+        if ($attempts >= count($delays)) {
+            leadtrackr_give_up_on_lead($key, $attempts);
+            continue;
+        }
+
+        $item['attempts'] = $attempts;
+        $item['nextAttemptAt'] = time() + $delays[$attempts];
+        $item['lastCode'] = leadtrackr_lead_failure_code($response);
+        update_option($key, $item, false);
+
+        $next_wake = $next_wake ? min($next_wake, $item['nextAttemptAt']) : $item['nextAttemptAt'];
+    }
+
+    delete_option(LEADTRACKR_RETRY_LOCK);
+
+    if ($next_wake) {
+        leadtrackr_schedule_retry($next_wake);
+    }
+}
+
+add_action(LEADTRACKR_RETRY_HOOK, 'leadtrackr_retry_leads');
+
+register_deactivation_hook(__FILE__, function () {
+    // Queued leads stay in place and are tried again when the plugin is
+    // switched back on; only the wake-up is removed.
+    wp_clear_scheduled_hook(LEADTRACKR_RETRY_HOOK);
+});
+
+// A queue without a wake-up (the plugin was switched off and on again, or a
+// cron event was lost) would wait forever. Checked when someone opens the
+// WordPress admin, at most once every ten minutes. admin_init also fires on
+// admin-ajax.php, which is where several form plugins post a visitor's
+// submission: nothing of this may run there.
+leadtrackr_add_guarded_action('admin_init', function () {
+    if (wp_doing_ajax() || wp_doing_cron() || get_transient('leadtrackr_queue_checked')) {
+        return;
+    }
+    set_transient('leadtrackr_queue_checked', 1, 10 * MINUTE_IN_SECONDS);
+
+    if (!wp_next_scheduled(LEADTRACKR_RETRY_HOOK) && leadtrackr_retry_keys(1)) {
+        leadtrackr_schedule_retry(time() + MINUTE_IN_SECONDS);
+    }
+});
 
 /**
  * Record why a lead did not arrive. Without this a 401 or a timeout is
@@ -1578,6 +2124,8 @@ function leadtrackr_gravity_forms_submission($entry, $form)
         }
     }
 
+    $client_ip = leadtrackr_client_ip();
+
     $data = array(
         'projectId' => get_option('leadtrackr_project_id', ''),
         'formData' => array(
@@ -1588,7 +2136,7 @@ function leadtrackr_gravity_forms_submission($entry, $form)
         ),
         'userData' => leadtrackr_extract_user_data($form_fields, $field_types),
         'deviceData' => array(
-            'ipAddress' => $entry['ip'] ?? '',
+            'ipAddress' => $client_ip !== '' ? $client_ip : ($entry['ip'] ?? ''),
             'userAgent' => $entry['user_agent'] ?? '',
         ),
         'attributionData' => leadtrackr_parse_attributes_data(),
@@ -1639,8 +2187,9 @@ function leadtrackr_cf7_submission($contact_form)
     );
 
 
-    if (isset($_SERVER['REMOTE_ADDR']) && !empty($_SERVER['REMOTE_ADDR'])) {
-        $data['deviceData']['ipAddress'] = sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR']));
+    $client_ip = leadtrackr_client_ip();
+    if ($client_ip !== '') {
+        $data['deviceData']['ipAddress'] = $client_ip;
     }
 
     if (isset($_SERVER['HTTP_USER_AGENT']) && !empty($_SERVER['HTTP_USER_AGENT'])) {
@@ -1720,7 +2269,7 @@ function leadtrackr_elementor_forms_submission($record)
         ),
         'userData' => array(),
         'deviceData' => array(
-            'ipAddress' => isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '',
+            'ipAddress' => leadtrackr_client_ip(),
             'userAgent' => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '',
         ),
         'attributionData' => leadtrackr_parse_attributes_data(),
@@ -1777,7 +2326,7 @@ function leadtrackr_wpforms_forms_submission($fields, $entry, $form_data, $entry
         ),
         'userData' => array(),
         'deviceData' => array(
-            'ipAddress' => isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '',
+            'ipAddress' => leadtrackr_client_ip(),
             'userAgent' => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '',
         ),
         'attributionData' => leadtrackr_parse_attributes_data(),
@@ -1803,7 +2352,21 @@ function leadtrackr_wpforms_forms_submission($fields, $entry, $form_data, $entry
     }
 
     $data['formData']['formFields'] = $form_fields;
-    $data['userData'] = leadtrackr_extract_user_data($form_fields, $field_types);
+
+    // WPForms calls the parts of its Name field first and last. The form fields
+    // keep those names, but as they stand neither matches a known first or last
+    // name, so the lead arrived without one. Only the copy used for matching is
+    // renamed.
+    $name_parts = array('first' => 'first_name', 'last' => 'last_name');
+    $user_fields = array();
+    foreach ($form_fields as $label => $value) {
+        $known = isset($name_parts[$label]) && !isset($form_fields[$name_parts[$label]])
+            ? $name_parts[$label]
+            : $label;
+        $user_fields[$known] = $value;
+    }
+
+    $data['userData'] = leadtrackr_extract_user_data($user_fields, $field_types);
 
     $response = leadtrackr_send_lead($data);
 
@@ -1843,7 +2406,7 @@ function leadtrackr_fluent_forms_submission($submissionId, $formData, $form) {
         ),
         'userData' => array(),
         'deviceData' => array(
-            'ipAddress' => isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '',
+            'ipAddress' => leadtrackr_client_ip(),
             'userAgent' => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '',
         ),
         'attributionData' => leadtrackr_parse_attributes_data(),
@@ -1852,7 +2415,13 @@ function leadtrackr_fluent_forms_submission($submissionId, $formData, $form) {
     $form_fields = array();
 
     foreach ($formData as $key => $value) {
-        if (in_array($key, array('__fluent_form_embded_post_id', '_fluentform_1_fluentformnonce', '_wp_http_referer'))) {
+        // The nonce field carries the form's own ID, so it is matched by pattern:
+        // a fixed name only ever covered form 1, and every other form sent its
+        // nonce along as if it were an answer.
+        if (
+            in_array($key, array('__fluent_form_embded_post_id', '_wp_http_referer'), true)
+            || preg_match('/^_fluentform_\d+_fluentformnonce$/', (string)$key)
+        ) {
             continue;
         }
 
@@ -1888,7 +2457,7 @@ function leadtrackr_divi_contact_form_submission($processed_fields_values, $et_c
         ),
         'userData' => array(),
         'deviceData' => array(
-            'ipAddress' => isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '',
+            'ipAddress' => leadtrackr_client_ip(),
             'userAgent' => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '',
         ),
         'attributionData' => leadtrackr_parse_attributes_data(),
@@ -1911,3 +2480,462 @@ function leadtrackr_divi_contact_form_submission($processed_fields_values, $et_c
 }
 
 leadtrackr_add_guarded_action('et_pb_contact_form_submit', 'leadtrackr_divi_contact_form_submission', 10, 3);
+
+/**
+ * The integrations below (Ninja Forms, Formidable Forms, Forminator, SureForms
+ * and custom-coded forms) share these two helpers instead of each repeating the
+ * tracking check and the lead payload.
+ */
+
+/**
+ * Whether a form should be sent, and under which custom name.
+ *
+ * @return array|null Null when the form is not tracked, otherwise its custom title.
+ */
+function leadtrackr_form_tracking($track_all_option, $forms_option, $form_id)
+{
+    $stored = array_filter(leadtrackr_forms_option($forms_option), function ($form) use ($form_id) {
+        // Compared as text: depending on the builder and on how the setting was
+        // saved, the same ID arrives as a number or as a string.
+        return (string)$form['id'] === (string)$form_id;
+    });
+    $stored = reset($stored);
+
+    if (!get_option($track_all_option, false) && (empty($stored) || empty($stored['sendToLeadTrackr']))) {
+        return null;
+    }
+
+    return array('customTitle' => !empty($stored) ? ($stored['customTitle'] ?? '') : '');
+}
+
+/**
+ * Field types that never hold an answer, or hold one that must not leave the site.
+ */
+function leadtrackr_is_skipped_field_type($type)
+{
+    $type = strtolower((string)$type);
+
+    if (in_array($type, array(
+        'submit', 'html', 'hr', 'divider', 'section', 'break', 'page-break', 'pagination', 'end_divider',
+        'captcha', 'recaptcha', 'recaptcha_v3', 'hcaptcha', 'turnstile', 'honeypot', 'spam', 'confirm',
+    ), true)) {
+        return true;
+    }
+
+    // Matched on how the type starts: builders have several of each
+    // (passwordconfirm, creditcardnumber, creditcardcvc, stripe-ocs).
+    foreach (array('password', 'creditcard', 'credit_card', 'credit-card', 'stripe', 'paypal') as $prefix) {
+        if (strpos($type, $prefix) === 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Build and send the lead for one submission.
+ *
+ * @param string|int $form_id     The form's ID in its builder.
+ * @param string     $form_name   The form's title.
+ * @param string     $custom_name The custom name set in the plugin settings.
+ * @param array      $form_fields Label => value, as shown on the lead.
+ * @param array      $field_types Label => input type ('email', 'tel' or 'phone'), where the builder declares one.
+ * @param array      $name_parts  'first_name' / 'last_name' => value, where the builder declares which field is which.
+ */
+function leadtrackr_send_form_lead($form_id, $form_name, $custom_name, $form_fields, $field_types = array(), $name_parts = array())
+{
+    // A name the builder itself identified goes first, under a name the
+    // matching knows, so a label such as "Your name" cannot lose it.
+    $user_fields = array_merge(array_filter($name_parts, 'is_scalar'), $form_fields);
+
+    $data = array(
+        'projectId' => get_option('leadtrackr_project_id', ''),
+        'formData' => array(
+            'formId' => $form_id,
+            'formName' => $form_name,
+            'customFormName' => $custom_name,
+            'formFields' => $form_fields,
+        ),
+        'userData' => leadtrackr_extract_user_data($user_fields, $field_types),
+        'deviceData' => array(
+            'ipAddress' => leadtrackr_client_ip(),
+            'userAgent' => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '',
+        ),
+        'attributionData' => leadtrackr_parse_attributes_data(),
+    );
+
+    $response = leadtrackr_send_lead($data);
+
+    if (is_wp_error($response)) {
+        error_log('LeadTrackr: Error sending form ' . $form_id . ' to LeadTrackr: ' . $response->get_error_message());
+    }
+}
+
+/**
+ * Handle Ninja Forms submission.
+ *
+ * @param array $form_data The processed submission: form_id, settings and fields.
+ */
+function leadtrackr_ninja_forms_submission($form_data)
+{
+    if (!is_array($form_data)) {
+        return;
+    }
+
+    $form_id = (int)($form_data['form_id'] ?? 0);
+    if (!$form_id) {
+        return;
+    }
+
+    $tracking = leadtrackr_form_tracking('leadtrackr_ninja_track_all', 'leadtrackr_ninja_forms', $form_id);
+    if ($tracking === null) {
+        return;
+    }
+
+    $form_fields = array();
+    $field_types = array();
+    $name_parts = array();
+
+    foreach ((array)($form_data['fields'] ?? array()) as $field) {
+        if (!is_array($field)) {
+            continue;
+        }
+
+        $type = $field['type'] ?? ($field['settings']['type'] ?? '');
+        $value = $field['value'] ?? '';
+        if (leadtrackr_is_skipped_field_type($type) || $value === '' || $value === null) {
+            continue;
+        }
+
+        $label = $field['label'] ?? ($field['settings']['label'] ?? '');
+        if ($label === '') {
+            $label = $field['key'] ?? ($field['settings']['key'] ?? 'field_' . ($field['id'] ?? ''));
+        }
+
+        $form_fields[$label] = $value;
+
+        if ($type === 'email' || $type === 'phone') {
+            $field_types[$label] = $type;
+        } elseif ($type === 'firstname') {
+            $name_parts['first_name'] = $value;
+        } elseif ($type === 'lastname') {
+            $name_parts['last_name'] = $value;
+        }
+    }
+
+    leadtrackr_send_form_lead(
+        $form_id,
+        $form_data['settings']['title'] ?? '',
+        $tracking['customTitle'],
+        $form_fields,
+        $field_types,
+        $name_parts
+    );
+}
+
+leadtrackr_add_guarded_action('ninja_forms_after_submission', 'leadtrackr_ninja_forms_submission', 10, 1);
+
+/**
+ * Handle Formidable Forms submission.
+ *
+ * @param int   $entry_id The entry that was just created.
+ * @param int   $form_id  The form it belongs to.
+ * @param array $args     is_child: whether this is a repeater row inside another form.
+ */
+function leadtrackr_formidable_submission($entry_id, $form_id, $args = array())
+{
+    $form_id = (int)$form_id;
+    if (!$form_id || !class_exists('FrmEntry') || !class_exists('FrmField')) {
+        return;
+    }
+
+    // A row of a repeater is saved as an entry of its own. The lead is the
+    // form around it.
+    if (is_array($args) && !empty($args['is_child'])) {
+        return;
+    }
+
+    // An entry added by hand in the WordPress admin is not a visitor's
+    // submission: it would carry the admin's own IP address and click IDs.
+    if (is_admin() && !wp_doing_ajax()) {
+        return;
+    }
+
+    $tracking = leadtrackr_form_tracking('leadtrackr_formidable_track_all', 'leadtrackr_formidable_forms', $form_id);
+    if ($tracking === null) {
+        return;
+    }
+
+    $entry = FrmEntry::getOne($entry_id, true);
+
+    // Formidable also stores drafts and submissions it flagged as spam, and
+    // fires this hook for them. Only a finished, accepted entry (0) is a lead.
+    if (is_object($entry) && isset($entry->is_draft) && (int)$entry->is_draft !== 0) {
+        return;
+    }
+
+    $values = is_object($entry) && isset($entry->metas) && is_array($entry->metas) ? $entry->metas : array();
+
+    $form_fields = array();
+    $field_types = array();
+    $name_parts = array();
+
+    foreach ((array)FrmField::get_all_for_form($form_id) as $field) {
+        if (!is_object($field) || !isset($values[$field->id]) || leadtrackr_is_skipped_field_type($field->type)) {
+            continue;
+        }
+
+        $value = $values[$field->id];
+        if ($value === '' || $value === array()) {
+            continue;
+        }
+
+        $label = !empty($field->name) ? $field->name : 'field_' . $field->id;
+        $form_fields[$label] = $value;
+
+        if ($field->type === 'email' || $field->type === 'phone') {
+            $field_types[$label] = $field->type;
+        } elseif ($field->type === 'name' && is_array($value)) {
+            $name_parts['first_name'] = $value['first'] ?? '';
+            $name_parts['last_name'] = $value['last'] ?? '';
+        } elseif (strcasecmp($label, 'first') === 0 && is_scalar($value)) {
+            $name_parts['first_name'] = $value;
+        } elseif (strcasecmp($label, 'last') === 0 && is_scalar($value)) {
+            // Formidable's own starter form labels its two name fields "Name"
+            // and "Last".
+            $name_parts['last_name'] = $value;
+        }
+    }
+
+    leadtrackr_send_form_lead(
+        $form_id,
+        class_exists('FrmForm') ? (string)FrmForm::getName($form_id) : '',
+        $tracking['customTitle'],
+        $form_fields,
+        $field_types,
+        array_filter($name_parts)
+    );
+}
+
+leadtrackr_add_guarded_action('frm_after_create_entry', 'leadtrackr_formidable_submission', 30, 3);
+
+/**
+ * Handle Forminator submission.
+ *
+ * @param object $entry            The entry being saved.
+ * @param int    $form_id          The form's ID.
+ * @param array  $field_data_array One row per field: name (the field's slug, such as email-1) and value.
+ */
+function leadtrackr_forminator_submission($entry, $form_id, $field_data_array)
+{
+    $form_id = (int)$form_id;
+    if (!$form_id || !is_array($field_data_array)) {
+        return;
+    }
+
+    // Forminator runs this hook for everything it stores, not only for a
+    // finished submission: a draft the visitor saved, a form they left half
+    // filled in (abandonment tracking) and a submission it flagged as spam.
+    // None of those is a lead.
+    if (is_object($entry)) {
+        $status = isset($entry->status) ? (string)$entry->status : '';
+        if (!empty($entry->is_spam) || in_array($status, array('draft', 'abandoned', 'spam'), true)) {
+            return;
+        }
+    }
+
+    $tracking = leadtrackr_form_tracking('leadtrackr_forminator_track_all', 'leadtrackr_forminator_forms', $form_id);
+    if ($tracking === null) {
+        return;
+    }
+
+    // Forminator hands over slugs (email-1, text-2). The labels the site owner
+    // typed live on the form itself.
+    $labels = array();
+    $form_name = '';
+    if (class_exists('Forminator_API')) {
+        $form = Forminator_API::get_form($form_id);
+        if (is_object($form) && !is_wp_error($form)) {
+            $form_name = isset($form->settings['formName']) ? (string)$form->settings['formName'] : '';
+            foreach ((array)$form->get_fields() as $form_field) {
+                // raw is read through the model's magic getter, so isset() on it
+                // says no even when the label is there.
+                $raw = is_object($form_field) ? $form_field->raw : null;
+                if (is_array($raw) && !empty($form_field->slug) && !empty($raw['field_label'])) {
+                    $labels[$form_field->slug] = (string)$raw['field_label'];
+                }
+            }
+        }
+    }
+
+    $form_fields = array();
+    $field_types = array();
+    $name_parts = array();
+
+    foreach ($field_data_array as $field) {
+        $slug = is_array($field) && isset($field['name']) ? (string)$field['name'] : '';
+        // A field's slug is its type and a number (email-1, text-2). Anything
+        // else is Forminator's own bookkeeping, such as _forminator_user_ip.
+        if (!preg_match('/^[a-z][a-z-]*-\d+$/', $slug)) {
+            continue;
+        }
+
+        $type = preg_replace('/-\d+$/', '', $slug);
+        $value = $field['value'] ?? '';
+        if (leadtrackr_is_skipped_field_type($type) || $value === '' || $value === array()) {
+            continue;
+        }
+
+        $label = $labels[$slug] ?? $slug;
+        $form_fields[$label] = $value;
+
+        if ($type === 'email' || $type === 'phone') {
+            $field_types[$label] = $type;
+        } elseif ($type === 'name' && is_array($value)) {
+            $name_parts['first_name'] = $value['first-name'] ?? '';
+            $name_parts['last_name'] = $value['last-name'] ?? '';
+        }
+    }
+
+    leadtrackr_send_form_lead($form_id, $form_name, $tracking['customTitle'], $form_fields, $field_types, array_filter($name_parts));
+}
+
+leadtrackr_add_guarded_action('forminator_custom_form_submit_before_set_fields', 'leadtrackr_forminator_submission', 10, 3);
+
+/**
+ * Handle SureForms submission.
+ *
+ * @param array $response What SureForms answers the visitor: form_id, form_name and data (label => value).
+ */
+function leadtrackr_sureforms_submission($response)
+{
+    if (!is_array($response) || empty($response['success'])) {
+        return;
+    }
+
+    $form_id = (int)($response['form_id'] ?? 0);
+    if (!$form_id) {
+        return;
+    }
+
+    $tracking = leadtrackr_form_tracking('leadtrackr_sureforms_track_all', 'leadtrackr_sureforms_forms', $form_id);
+    if ($tracking === null) {
+        return;
+    }
+
+    $form_fields = array();
+    foreach ((array)($response['data'] ?? array()) as $label => $value) {
+        // SureForms does not say which type a field is, so a password field
+        // can only be recognised by its name.
+        if ($value === '' || $value === null || $value === array() || stripos((string)$label, 'password') !== false) {
+            continue;
+        }
+        $form_fields[(string)$label] = $value;
+    }
+
+    // SureForms only passes names. Which of them is the email or the phone
+    // field is declared by the form's own blocks, under the field's slug or
+    // its label depending on the SureForms version.
+    $field_types = array();
+    $blocks = function_exists('parse_blocks') ? parse_blocks((string)get_post_field('post_content', $form_id)) : array();
+    // Fields can sit inside layout blocks (columns), so the list is flattened.
+    for ($i = 0; $i < count($blocks) && $i < 500; $i++) {
+        if (!empty($blocks[$i]['innerBlocks']) && is_array($blocks[$i]['innerBlocks'])) {
+            foreach ($blocks[$i]['innerBlocks'] as $inner_block) {
+                $blocks[] = $inner_block;
+            }
+        }
+    }
+    foreach ($blocks as $block) {
+        $type = '';
+        if (($block['blockName'] ?? '') === 'srfm/email') {
+            $type = 'email';
+        } elseif (($block['blockName'] ?? '') === 'srfm/phone') {
+            $type = 'phone';
+        }
+        if ($type === '') {
+            continue;
+        }
+        foreach (array('slug', 'label') as $attribute) {
+            $name = isset($block['attrs'][$attribute]) ? (string)$block['attrs'][$attribute] : '';
+            if ($name !== '' && isset($form_fields[$name])) {
+                $field_types[$name] = $type;
+            }
+        }
+    }
+
+    leadtrackr_send_form_lead($form_id, (string)($response['form_name'] ?? ''), $tracking['customTitle'], $form_fields, $field_types);
+}
+
+leadtrackr_add_guarded_action('srfm_form_submit', 'leadtrackr_sureforms_submission', 10, 1);
+
+/**
+ * Whether custom forms are sent. On unless the site owner switched it off: the
+ * line of code is itself the choice to track the form. Stored as '1' / '0',
+ * because WordPress does not store a plain false for an option that is new.
+ */
+function leadtrackr_custom_forms_enabled()
+{
+    return get_option('leadtrackr_custom_forms_enabled', '1') !== '0';
+}
+
+/**
+ * Send a form that no supported builder made, from the code that handles it:
+ *
+ *     do_action('leadtrackr_track_form', 'Whitepaper download', array('name' => $name, 'email' => $email));
+ *
+ * Call it while handling the visitor's own request, once the submission is
+ * accepted: the click IDs and the channel path are read from that request.
+ *
+ * @param string $form_name   The name the form gets in LeadTrackr.
+ * @param array  $fields      Label => value.
+ * @param array  $field_types Optional. Label => 'email' or 'phone', for labels the matching cannot recognise.
+ */
+function leadtrackr_custom_form_submission($form_name = '', $fields = array(), $field_types = array())
+{
+    $form_name = is_scalar($form_name) ? trim(sanitize_text_field((string)$form_name)) : '';
+    if ($form_name === '' || !is_array($fields)) {
+        return;
+    }
+
+    // When the code last offered a lead and for which form, so the settings
+    // page can show that the developer's line works. The form's name only.
+    $enabled = leadtrackr_custom_forms_enabled();
+    update_option('leadtrackr_custom_last', array(
+        'at' => time(),
+        'name' => substr($form_name, 0, 120),
+        'sent' => $enabled,
+    ), false);
+
+    // The site owner's switch. Off means the code keeps running and nothing
+    // is sent, so a form can be kept out of LeadTrackr without a code change.
+    if (!$enabled) {
+        return;
+    }
+
+    $form_fields = array();
+    foreach ($fields as $label => $value) {
+        $label = (string)$label;
+        // A leading underscore is the convention for fields that are not answers
+        // (_wpnonce, _wp_http_referer).
+        if ($label === '' || $label[0] === '_' || $value === '' || $value === null || $value === array()) {
+            continue;
+        }
+        $form_fields[$label] = $value;
+    }
+
+    if (empty($form_fields)) {
+        return;
+    }
+
+    leadtrackr_send_form_lead(
+        sanitize_title($form_name),
+        $form_name,
+        '',
+        $form_fields,
+        is_array($field_types) ? $field_types : array()
+    );
+}
+
+leadtrackr_add_guarded_action('leadtrackr_track_form', 'leadtrackr_custom_form_submission', 10, 3);

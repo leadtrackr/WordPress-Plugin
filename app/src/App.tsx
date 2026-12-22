@@ -2,7 +2,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "./components/ui/tabs";
 import logoSvg from "./assets/logo.svg";
 import { Input } from "./components/ui/input";
 import { Button } from "./components/ui/button";
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "./components/ui/use-toast";
 import {
   ToggleField,
@@ -13,6 +13,7 @@ import {
 } from "./components/ui/section";
 import { Switch } from "./components/ui/switch";
 import { links } from "./links";
+import { StatusCard, timeAgo, type DeliveryStatus } from "./components/status-card";
 
 interface LeadTrackrForm {
   id: string;
@@ -73,10 +74,16 @@ declare global {
       elementor: BuilderData;
       wpforms: BuilderData;
       fluentForms: BuilderData;
+      ninjaForms: BuilderData;
+      formidable: BuilderData;
+      forminator: BuilderData;
+      sureforms: BuilderData;
       divi: {
         enabled: boolean;
         processContactForm: boolean;
       };
+      status: DeliveryStatus;
+      customForms?: { enabled: boolean; lastAt: number; lastName: string; lastSent: boolean };
       leadbot: LeadBotSettings;
       leadbotSrc: string;
       leadbotPreviewEndpoint: string;
@@ -89,12 +96,45 @@ declare global {
  * save calls all read from the same place instead of repeating the mapping.
  */
 const BUILDERS = [
-  { tab: "gravity-forms", label: "Gravity Forms", key: "gravityForms" },
-  { tab: "contact-form-7", label: "Contact Form 7", key: "cf7" },
-  { tab: "elementor", label: "Elementor", key: "elementor" },
-  { tab: "wpforms", label: "WPForms", key: "wpforms" },
-  { tab: "fluent-forms", label: "Fluent Forms", key: "fluentForms" },
+  { tab: "gravity-forms", label: "Gravity Forms", key: "gravityForms", initials: "GF", tint: "bg-orange-100 text-orange-800" },
+  { tab: "contact-form-7", label: "Contact Form 7", key: "cf7", initials: "C7", tint: "bg-sky-100 text-sky-800" },
+  { tab: "elementor", label: "Elementor", key: "elementor", initials: "El", tint: "bg-pink-100 text-pink-800" },
+  { tab: "wpforms", label: "WPForms", key: "wpforms", initials: "WP", tint: "bg-amber-100 text-amber-800" },
+  { tab: "fluent-forms", label: "Fluent Forms", key: "fluentForms", initials: "FF", tint: "bg-indigo-100 text-indigo-800" },
+  { tab: "ninja-forms", label: "Ninja Forms", key: "ninjaForms", initials: "NF", tint: "bg-red-100 text-red-800" },
+  { tab: "formidable", label: "Formidable", key: "formidable", initials: "Fo", tint: "bg-teal-100 text-teal-800" },
+  { tab: "forminator", label: "Forminator", key: "forminator", initials: "Fm", tint: "bg-blue-100 text-blue-800" },
+  { tab: "sureforms", label: "SureForms", key: "sureforms", initials: "SF", tint: "bg-violet-100 text-violet-800" },
 ] as const;
+
+const DIVI_TINT = "bg-purple-100 text-purple-800";
+
+/** The line of code a developer adds for a form no supported plugin made. */
+const CUSTOM_FORM_SNIPPET =
+  "do_action('leadtrackr_track_form', 'Whitepaper download', array(\n    'name'  => $name,\n    'email' => $email,\n));";
+
+/** Initials on a tinted square: a recognisable mark without shipping another company's logo. */
+function Mark({ initials, tint, size = "sm" }: { initials: string; tint: string; size?: "sm" | "md" }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={
+        "inline-flex shrink-0 items-center justify-center rounded font-semibold " +
+        (size === "md" ? "h-7 w-7 text-xs " : "h-5 w-5 text-[10px] ") +
+        tint
+      }
+    >
+      {initials}
+    </span>
+  );
+}
+
+const NAV_ITEM =
+  "w-full justify-start gap-2 rounded-md px-2.5 py-2 text-left text-sm font-medium text-foreground hover:bg-muted data-[state=active]:bg-muted data-[state=active]:shadow-none";
+
+function NavGroup({ children }: { children: React.ReactNode }) {
+  return <p className="mb-1 mt-4 px-2.5 text-xs font-medium text-muted-foreground first:mt-0">{children}</p>;
+}
 
 const DEFAULT_UTM: UtmParams = {
   sourceParam: "utm_source",
@@ -128,11 +168,11 @@ function builderOf(tab: string) {
 function isBuilderEnabled(tab: string): boolean {
   if (tab === "divi") return window.wpData.divi.enabled;
   const builder = builderOf(tab);
-  return builder ? window.wpData[builder.key].enabled : true;
+  return builder ? Boolean(window.wpData[builder.key]?.enabled) : true;
 }
 
 function App() {
-  const [activeTab, setActiveTab] = useState<string>("general");
+  const [activeTab, setActiveTab] = useState<string>("overview");
   const [projectId, setProjectId] = useState<string>("");
   const [apiToken, setApiToken] = useState<string>("");
   const [apiTokenSet, setApiTokenSet] = useState<boolean>(bool(window.wpData.apiTokenSet));
@@ -171,13 +211,26 @@ function App() {
   // window.wpData is the state of things when the page was rendered; it never
   // changes again. Keeping the builder data here instead means switching tabs
   // shows what was just saved rather than resetting to that snapshot.
+  // A key can be missing for a moment right after an update, while the server
+  // still runs the previous version's PHP. An inactive, empty builder keeps the
+  // page standing until it catches up.
   const [builderData, setBuilderData] = useState<Record<string, BuilderData>>(() => ({
-    gravityForms: window.wpData.gravityForms,
-    cf7: window.wpData.cf7,
-    elementor: window.wpData.elementor,
-    wpforms: window.wpData.wpforms,
-    fluentForms: window.wpData.fluentForms,
+    ...Object.fromEntries(
+      BUILDERS.map((builder) => [builder.key, { enabled: false, forms: [], trackAll: false }])
+    ),
+    ...Object.fromEntries(
+      BUILDERS.filter((builder) => window.wpData[builder.key]).map((builder) => [
+        builder.key,
+        window.wpData[builder.key],
+      ])
+    ),
   }));
+  // On unless the site owner switched it off, also when the server has not
+  // said anything about it yet.
+  const [customEnabled, setCustomEnabled] = useState<boolean>(
+    window.wpData.customForms ? bool(window.wpData.customForms.enabled) : true
+  );
+  const [savedCustomEnabled, setSavedCustomEnabled] = useState<boolean>(customEnabled);
   const [forms, setForms] = useState<LeadTrackrForm[]>([]);
   const [trackAll, setTrackAll] = useState<boolean>(false);
   const [diviProcessContactForm, setDiviProcessContactForm] = useState<boolean>(
@@ -224,7 +277,42 @@ function App() {
   const tokenRequired = bool(window.wpData.apiTokenRequired);
   const connected = hasProject && (apiTokenSet || !tokenRequired);
 
+  // For the status card: does a form on this site create a lead? Read from
+  // what is saved, not from a tab that is still being edited.
+  const activeBuilders = BUILDERS.filter((builder) => builderData[builder.key]?.enabled);
+  const tracksForms =
+    activeBuilders.some(
+      (builder) =>
+        builderData[builder.key].trackAll ||
+        builderData[builder.key].forms.some((form) => form.sendToLeadTrackr)
+    ) ||
+    (window.wpData.divi.enabled && bool(window.wpData.divi.processContactForm));
+
+  /** What the menu and the overview say about one builder: "All", "2 of 5" or "Off". */
+  const builderStatus = (key: (typeof BUILDERS)[number]["key"]) => {
+    const data = builderData[key];
+    const chosen = data.forms.filter((form) => form.sendToLeadTrackr).length;
+    if (data.trackAll) return { short: "All", long: "Every form is tracked", on: true };
+    if (chosen > 0) {
+      return {
+        short: `${chosen} of ${data.forms.length}`,
+        long: `${chosen} of ${data.forms.length} forms tracked`,
+        on: true,
+      };
+    }
+    return { short: "Off", long: "No form tracked yet", on: false };
+  };
+  const inactiveLabels = [
+    ...BUILDERS.filter((builder) => !builderData[builder.key]?.enabled).map((builder) => builder.label),
+    ...(window.wpData.divi.enabled ? [] : ["Divi"]),
+  ];
+  const diviOn = bool(window.wpData.divi.processContactForm);
+
   const discardChanges = () => {
+    if (activeTab === "custom") {
+      setCustomEnabled(savedCustomEnabled);
+      return;
+    }
     if (activeTab === "leadbot") {
       setLeadbot(savedLeadbot);
       return;
@@ -248,6 +336,10 @@ function App() {
       ? generalDirty
       : activeTab === "leadbot"
       ? leadbotDirty
+      : activeTab === "custom"
+      ? customEnabled !== savedCustomEnabled
+      : activeTab === "overview"
+      ? false
       : connected && formsDirty;
 
   // Closing or reloading with unsaved changes now costs a browser confirm
@@ -271,6 +363,9 @@ function App() {
   // rewritten instead of a component that re-renders. Debounced so typing does
   // not reload it on every keystroke.
   const [previewOf, setPreviewOf] = useState<LeadBotSettings>(leadbot);
+  // The example on the LeadBot page while it is switched off. It loads the
+  // real script, so it only does that once the site owner asks for it.
+  const [showLeadbotExample, setShowLeadbotExample] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setPreviewOf(leadbot), 400);
     return () => clearTimeout(timer);
@@ -384,6 +479,14 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
     setLoading(false);
   };
 
+  const onSaveCustomForms = async () => {
+    setLoading(true);
+    const response = await post("custom-forms", { enabled: customEnabled });
+    if (response.ok) setSavedCustomEnabled(customEnabled);
+    notify(response.ok, "Custom forms");
+    setLoading(false);
+  };
+
   const onSaveForms = async () => {
     setLoading(true);
 
@@ -430,11 +533,11 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
       return (
         <EmptyState title="Finish the connection first">
           {tokenRequired
-            ? "Add your Project ID and API token under General before choosing which forms to track. Until both are set, nothing can be sent to LeadTrackr."
-            : "Add your Project ID under General before choosing which forms to track. Nothing can be sent to LeadTrackr until it is set."}
+            ? "Add your Project ID and API token under Connection before choosing which forms to track. Until both are set, nothing can be sent to LeadTrackr."
+            : "Add your Project ID under Connection before choosing which forms to track. Nothing can be sent to LeadTrackr until it is set."}
           <span className="mt-3 block">
             <Button variant="outline" onClick={() => setActiveTab("general")}>
-              Go to General
+              Go to Connection
             </Button>
           </span>
         </EmptyState>
@@ -474,7 +577,7 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
 
     return (
       <Section
-        title={`${label} forms`}
+        title={label?.endsWith("Forms") ? label : `${label} forms`}
         description="Pick which forms create a lead in LeadTrackr. A custom name replaces the form title in your reports."
       >
         <ToggleField
@@ -488,15 +591,15 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
           }}
         />
 
-        {!trackAll && (
+        {(
           <div className="mt-5 overflow-hidden rounded-lg border border-border">
             <table className="w-full text-sm">
               <thead className="bg-muted/50 text-left">
                 <tr>
-                  <th className="px-4 py-2.5 font-medium w-20">ID</th>
+                  <th className="px-4 py-2.5 font-medium w-14">ID</th>
                   <th className="px-4 py-2.5 font-medium">Form</th>
-                  <th className="px-4 py-2.5 font-medium w-64">Custom name</th>
-                  <th className="px-4 py-2.5 font-medium w-32">Send</th>
+                  <th className="px-4 py-2.5 font-medium w-56">Custom name</th>
+                  <th className="px-4 py-2.5 font-medium w-20">Send</th>
                 </tr>
               </thead>
               <tbody>
@@ -525,7 +628,8 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
                         <Switch
                           id={`send-to-leadtrackr-${form.id}`}
                           aria-label={`Send ${form.title} to LeadTrackr`}
-                          checked={Boolean(form.sendToLeadTrackr)}
+                          checked={trackAll || Boolean(form.sendToLeadTrackr)}
+                          disabled={trackAll}
                           onCheckedChange={(checked) => {
                             setFormsDirty(true);
                             setForms(
@@ -554,7 +658,7 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
   })();
 
   return (
-    <div className="mx-auto max-w-5xl py-8 pr-8">
+    <div className="mx-auto max-w-7xl py-8 pr-8">
       <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-4">
           <img src={logoSvg} className="h-7" alt="LeadTrackr" />
@@ -609,26 +713,165 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
         </div>
       )}
 
-      <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList>
-          <TabsTrigger value="general">General</TabsTrigger>
-          <TabsTrigger value="leadbot">LeadBot</TabsTrigger>
-          {BUILDERS.map((builder) => (
-            <TabsTrigger
-              key={builder.tab}
-              value={builder.tab}
-              disabled={!window.wpData[builder.key].enabled}
-            >
-              {builder.label}
+      <Tabs
+        value={activeTab}
+        onValueChange={setActiveTab}
+        orientation="vertical"
+        className="grid grid-cols-[13.5rem_minmax(0,1fr)] items-start gap-6"
+      >
+        <TabsList className="sticky top-10 flex h-auto flex-col items-stretch justify-start bg-transparent p-0">
+          <NavGroup>LeadTrackr</NavGroup>
+          <TabsTrigger value="overview" className={NAV_ITEM}>
+            Overview
+          </TabsTrigger>
+          <TabsTrigger value="general" className={NAV_ITEM}>
+            Connection
+          </TabsTrigger>
+          <TabsTrigger value="leadbot" className={NAV_ITEM}>
+            <span className="flex-1">LeadBot</span>
+            <span className="text-xs font-normal text-muted-foreground">
+              {savedLeadbot.enabled ? "On" : "Off"}
+            </span>
+          </TabsTrigger>
+
+          <NavGroup>Forms on this site</NavGroup>
+          {activeBuilders.map((builder) => (
+            <TabsTrigger key={builder.tab} value={builder.tab} className={NAV_ITEM}>
+              <Mark initials={builder.initials} tint={builder.tint} />
+              <span className="flex-1">{builder.label}</span>
+              <span className="text-xs font-normal text-muted-foreground">
+                {builderStatus(builder.key).short}
+              </span>
             </TabsTrigger>
           ))}
-          <TabsTrigger value="divi" disabled={!window.wpData.divi.enabled}>
-            Divi
+          {window.wpData.divi.enabled && (
+            <TabsTrigger value="divi" className={NAV_ITEM}>
+              <Mark initials="Di" tint={DIVI_TINT} />
+              <span className="flex-1">Divi</span>
+              <span className="text-xs font-normal text-muted-foreground">{diviOn ? "On" : "Off"}</span>
+            </TabsTrigger>
+          )}
+          <TabsTrigger value="custom" className={NAV_ITEM}>
+            <Mark initials="</>" tint="bg-muted text-muted-foreground" />
+            <span className="flex-1">Custom forms</span>
+            <span className="text-xs font-normal text-muted-foreground">
+              {savedCustomEnabled ? "On" : "Off"}
+            </span>
           </TabsTrigger>
+          {inactiveLabels.length > 0 && (
+            <p className="mt-3 px-2.5 text-xs leading-relaxed text-muted-foreground">
+              Also supported, not active on this site: {inactiveLabels.join(", ")}.
+            </p>
+          )}
         </TabsList>
 
-        <div className="mt-4">
-          <TabsContent value="general">
+        <div>
+          <TabsContent value="overview" className="mt-0">
+            {connected && window.wpData.status && (
+              <StatusCard
+                status={window.wpData.status}
+                tracksForms={tracksForms}
+                leadbotOn={savedLeadbot.enabled}
+                hasFormPlugin={activeBuilders.length > 0 || window.wpData.divi.enabled}
+                onChooseForms={() =>
+                  setActiveTab(activeBuilders[0]?.tab ?? (window.wpData.divi.enabled ? "divi" : "custom"))
+                }
+              />
+            )}
+            <Section
+              title="Where your leads come from"
+              description="Every source on this site that can create a lead in LeadTrackr."
+            >
+              <ul className="divide-y divide-border rounded-lg border border-border text-sm">
+                {activeBuilders.map((builder) => (
+                  <li key={builder.tab} className="flex items-center gap-3 px-4 py-3">
+                    <Mark initials={builder.initials} tint={builder.tint} size="md" />
+                    <span className="flex-1 font-medium">{builder.label}</span>
+                    <span className={builderStatus(builder.key).on ? "" : "text-muted-foreground"}>
+                      {builderStatus(builder.key).long}
+                    </span>
+                    <Button variant="outline" size="sm" onClick={() => setActiveTab(builder.tab)}>
+                      Settings
+                    </Button>
+                  </li>
+                ))}
+                {window.wpData.divi.enabled && (
+                  <li className="flex items-center gap-3 px-4 py-3">
+                    <Mark initials="Di" tint={DIVI_TINT} size="md" />
+                    <span className="flex-1 font-medium">Divi</span>
+                    <span className={diviOn ? "" : "text-muted-foreground"}>
+                      {diviOn ? "Contact forms are tracked" : "Not tracked yet"}
+                    </span>
+                    <Button variant="outline" size="sm" onClick={() => setActiveTab("divi")}>
+                      Settings
+                    </Button>
+                  </li>
+                )}
+                <li className="flex items-center gap-3 px-4 py-3">
+                  <Mark initials="</>" tint="bg-muted text-muted-foreground" size="md" />
+                  <span className="flex-1 font-medium">Custom forms</span>
+                  <span className={savedCustomEnabled ? "" : "text-muted-foreground"}>
+                    {savedCustomEnabled ? "Switched on" : "Switched off"}
+                  </span>
+                  <Button variant="outline" size="sm" onClick={() => setActiveTab("custom")}>
+                    Settings
+                  </Button>
+                </li>
+                <li className="flex items-center gap-3 px-4 py-3">
+                  <Mark initials="LB" tint="bg-primary_branding/15 text-primary_branding" size="md" />
+                  <span className="flex-1 font-medium">LeadBot</span>
+                  <span className={savedLeadbot.enabled ? "" : "text-muted-foreground"}>
+                    {savedLeadbot.enabled ? "Switched on" : "Switched off"}
+                  </span>
+                  <Button variant="outline" size="sm" onClick={() => setActiveTab("leadbot")}>
+                    Settings
+                  </Button>
+                </li>
+              </ul>
+              {activeBuilders.length === 0 && !window.wpData.divi.enabled && (
+                <p className="mt-3 text-sm text-muted-foreground">
+                  No supported form plugin is active on this site.
+                </p>
+              )}
+            </Section>
+          </TabsContent>
+
+          <TabsContent value="custom" className="mt-0">
+            <Section
+              title="Custom forms"
+              description="For a form that none of the supported plugins made, such as one built into your theme. Your developer adds one line to the code that handles the form."
+            >
+              <ToggleField
+                id="custom-forms-enabled"
+                label="Send custom forms to LeadTrackr"
+                hint="Turn this off to keep these forms out of LeadTrackr. The code on your site can stay as it is."
+                checked={customEnabled}
+                onChange={setCustomEnabled}
+              />
+              <p className="mb-5 mt-4 rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm">
+                {(() => {
+                  const custom = window.wpData.customForms;
+                  if (!custom || !custom.lastAt) {
+                    return "Nothing received from your own code yet. Once the line below runs for a submission, it shows here.";
+                  }
+                  const when = timeAgo(window.wpData.status.now - custom.lastAt);
+                  return custom.lastSent
+                    ? `Last one received ${when}, from the form "${custom.lastName}".`
+                    : `Your code offered a lead ${when}, from the form "${custom.lastName}". It was not sent, because this switch was off.`;
+                })()}
+              </p>
+              <pre className="overflow-x-auto rounded-lg border border-border bg-muted/50 p-4 text-xs leading-relaxed">
+                <code className="bg-transparent p-0">{CUSTOM_FORM_SNIPPET}</code>
+              </pre>
+              <ul className="mt-4 list-disc space-y-1.5 pl-5 text-sm text-muted-foreground">
+                <li>The first value is the name the form gets in LeadTrackr.</li>
+                <li>The second is the submitted fields. Name, email, phone and company are recognised by their name.</li>
+                <li>Call it once the submission is accepted, in the same request as the visitor's submission.</li>
+              </ul>
+            </Section>
+          </TabsContent>
+
+          <TabsContent value="general" className="mt-0">
             <Section
               title="Connection"
               description="Where this site sends its leads."
@@ -733,14 +976,14 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
 
           </TabsContent>
 
-          <TabsContent value="leadbot">
+          <TabsContent value="leadbot" className="mt-0">
             <Section
               title="LeadBot"
               description={
                 <>
-                  A contact launcher in the corner of your site: message, phone and WhatsApp,
-                  with every conversation landing in LeadTrackr with full attribution. The
-                  script is only loaded when this is switched on.{" "}
+                  A small contact button in the corner of your site. Visitors can leave a
+                  message, call you or start a WhatsApp chat, and every contact becomes a lead
+                  in LeadTrackr, with the ad or channel that brought the visitor in.{" "}
                   <ExternalLink href={links.docs.wordpress}>Documentation</ExternalLink>
                 </>
               }
@@ -750,14 +993,90 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
                 label="Enable the LeadBot on this site"
                 hint={
                   hasProject
-                    ? "Loads roughly 18 KB, after the page has rendered."
+                    ? "Adds a small script that loads after the page itself, so it does not slow your site down."
                     : "Fill in your Project ID first — the LeadBot needs it to send leads."
                 }
                 checked={leadbot.enabled}
                 onChange={(checked) => setBot("enabled", checked)}
                 disabled={!hasProject}
               />
+              <p className="mt-4 border-t pt-4 text-sm text-muted-foreground">
+                Rather have us do it? We can set up the LeadBot for you, or change it later.
+                Send a message to{" "}
+                <a className="font-medium text-primary_branding hover:underline" href={links.support}>
+                  support@leadtrackr.io
+                </a>
+                .
+              </p>
             </Section>
+
+            {!leadbot.enabled && (
+              <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_380px]">
+                <Section title="How it works" className="self-start">
+                  <ol className="space-y-4 text-sm">
+                    {[
+                      [
+                        "A button in the corner of every page",
+                        "With a short greeting next to it. You choose the corner, the colour and whose name and photo it shows.",
+                      ],
+                      [
+                        "The visitor picks how to reach you",
+                        "A message with their contact details, a phone call, or a WhatsApp chat. A channel only shows when you fill in its number.",
+                      ],
+                      [
+                        "The contact arrives in LeadTrackr as a lead",
+                        "With the ad, campaign or channel that brought the visitor to your site, just like a form submission.",
+                      ],
+                    ].map(([title, text], index) => (
+                      <li key={title} className="flex gap-3">
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary_branding/15 text-xs font-semibold text-primary_branding">
+                          {index + 1}
+                        </span>
+                        <span>
+                          <span className="block font-medium">{title}</span>
+                          <span className="mt-0.5 block text-muted-foreground">{text}</span>
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                  <p className="mt-5 border-t pt-4 text-sm text-muted-foreground">
+                    Useful when visitors would rather call or send a WhatsApp message than fill in
+                    a form: those contacts are otherwise not measured. You do not need a form
+                    plugin for it.
+                  </p>
+                  <p className="mt-3 text-sm text-muted-foreground">
+                    Nothing is fixed once it is on. The texts, the colours, the corner it sits in
+                    and the channels it offers can all be changed on this page at any time, and
+                    you see every change in a preview before you save it.
+                  </p>
+                </Section>
+
+                <aside className="self-start">
+                  <Section
+                    title="See it first"
+                    description="A working example with your current settings. Nothing is added to your site until you switch the LeadBot on."
+                  >
+                    {showLeadbotExample ? (
+                      <iframe
+                        title="LeadBot example"
+                        srcDoc={previewDoc}
+                        sandbox="allow-scripts allow-same-origin allow-popups"
+                        className="h-[520px] w-full rounded-md border border-border bg-white"
+                      />
+                    ) : (
+                      <div className="flex h-[220px] flex-col items-center justify-center gap-3 rounded-md border border-dashed border-border bg-muted/40 px-6 text-center">
+                        <p className="text-sm text-muted-foreground">
+                          Open the example and click the button in its corner to try it.
+                        </p>
+                        <Button variant="outline" onClick={() => setShowLeadbotExample(true)}>
+                          Show a live example
+                        </Button>
+                      </div>
+                    )}
+                  </Section>
+                </aside>
+              </div>
+            )}
 
             {leadbot.enabled && (
               <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_380px]">
@@ -1021,7 +1340,7 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
           </TabsContent>
 
           {[...BUILDERS.map((b) => b.tab), "divi"].map((tab) => (
-            <TabsContent key={tab} value={tab}>
+            <TabsContent key={tab} value={tab} className="mt-0">
               {formsContent}
             </TabsContent>
           ))}
@@ -1044,6 +1363,8 @@ html,body{height:100%;margin:0;background:#f0f0f1;font-family:system-ui,sans-ser
                   ? onSaveGeneral
                   : activeTab === "leadbot"
                   ? onSaveLeadBot
+                  : activeTab === "custom"
+                  ? onSaveCustomForms
                   : onSaveForms
               }
             >

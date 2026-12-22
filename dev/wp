@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# WP-CLI against the Local test site: dev/wp plugin list
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+require_site
+exec wp --path="$WP_PATH" "$@"

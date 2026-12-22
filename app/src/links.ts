@@ -8,6 +8,7 @@ const DOCS = "https://leadtrackr.io/docs";
 export const links = {
   dashboard: APP,
   projects: `${APP}/dashboard/projects`,
+  support: "mailto:support@leadtrackr.io",
 
   docs: {
     wordpress: `${DOCS}/lead-sources/wordpress-forms`,
