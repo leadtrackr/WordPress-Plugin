@@ -37,6 +37,7 @@ jobs:
       - run: mkdir leadtrackr
       - run: cp readme.txt leadtrackr/
       - run: cp leadtrackr.php leadtrackr/
+      - run: cp uninstall.php leadtrackr/
       - run: mkdir leadtrackr/app
       - run: cp -r app/dist leadtrackr/app
       - run: cp -r assets leadtrackr/

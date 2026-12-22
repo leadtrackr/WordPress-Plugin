@@ -1,11 +1,13 @@
 === LeadTrackr ===
 Requires at least: 6.0
-Tested up to: 7.0
+Tested up to: 7.2
 Requires PHP: 7.0
-Stable tag: 1.1.1
+Stable tag: 1.2.0
 License: GPL-2.0+
 License URI: http://www.gnu.org/licenses/gpl-2.0.txt
 Source code: https://github.com/leadtrackr/WordPress-Plugin
+
+Capture form submissions and send them to LeadTrackr for offline conversion tracking and attribution.
 
 ## Use of Third-Party Service
 
@@ -20,11 +22,15 @@ By using this plugin, users agree to transmit data to this external service as p
 
 ## Remote Script
 
-The optional LeadBot contact launcher is loaded from a third-party CDN, and only when it is switched on in the plugin settings. Sites that leave it off request nothing from this host.
+The optional LeadBot contact launcher is loaded from a third-party CDN, and only when it is switched on in the plugin settings. Sites that leave it off request nothing from this host. The one exception is the plugin's own settings page: when an administrator clicks "Show a live example" there, the script is loaded in that administrator's browser to show the example.
 
 - Script: `https://cdn.jsdelivr.net/gh/leadtrackr/leadtrackr-leadbot@1/dist/lt-leadbot.min.js`
 - Source code: https://github.com/leadtrackr/leadtrackr-leadbot
 - Submissions made through the LeadBot are sent to the same LeadTrackr API described above.
+
+## Data stored on your site
+
+A lead that could not be delivered is kept in the site's own database, with the submitted form fields, until it is delivered or the last retry has failed, about two days later. At most 200 leads are kept this way. For a lead that arrives at the first attempt, nothing about the lead is stored. The plugin does keep a count of leads sent per day and the time of the last delivery, for the status on the settings page. Deleting the plugin removes all of this.
 
 ## Cookies
 
@@ -37,6 +43,29 @@ With Channel Flow tracking enabled, the plugin sets two first-party cookies on t
 Channel Flow tracking is enabled by default on new installations and left disabled on sites that update from an earlier version.
 
 ## Changelog
+
+### 1.2.0
+
+Tested with WordPress 7.2.
+
+**Four more form builders.** Ninja Forms, Formidable Forms, Forminator and SureForms are now supported, each with its own tab: send every form, or pick forms and give them a custom name.
+
+**Custom-coded forms.** A form built in your own theme or plugin code can be sent with one line, called while handling the visitor's submission: `do_action('leadtrackr_track_form', 'Whitepaper download', array('name' => $name, 'email' => $email));` The settings page has a switch to stop sending these forms without changing the code, and shows when the last one came in.
+
+**Leads are kept when LeadTrackr cannot be reached.** A lead that could not be delivered stays on the site and is sent again in the background. The first retry follows after 2 minutes, and six more follow over about two days. Every submission carries its own ID, so a lead that did arrive is never created twice. A request LeadTrackr rejects, such as one with a wrong API token, is not retried. Retries run on WordPress's scheduled tasks (WP-Cron).
+
+**A clearer settings page.** The settings now have a menu on the left with two groups: LeadTrackr itself (overview, connection, LeadBot) and the forms on your site. Only form plugins that are active are listed, each with how many of its forms are tracked. A custom name can now also be set while every form is tracked.
+
+**A status card on the settings page.** One line that says whether leads are arriving, when the last one was sent and how many went out in the last 7 days. It also says when leads are waiting to be sent again, when LeadTrackr did not accept a lead and why, and when no form is tracked yet.
+
+**The visitor's real IP address behind Cloudflare or a proxy.** Sites behind Cloudflare, a load balancer or a caching proxy sent the proxy's address with every lead. The address the proxy passes on is now used. Developers can adjust it with the `leadtrackr_client_ip` filter.
+
+**Deleting the plugin removes its data.** The project ID, the API token, the form settings and any queued leads are removed when the plugin is deleted from the Plugins screen. Deactivating or updating keeps everything. After deleting, a new installation has to be connected and set up again.
+
+Fixed:
+
+* WPForms leads arrived without a first and last name when the form used a Name field with separate first and last inputs. Email, phone and company were not affected.
+* Fluent Forms leads carried the form's security nonce as if it were a form field, on every form except the first one created on the site.
 
 ### 1.1.2
 
